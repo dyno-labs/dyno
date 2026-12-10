@@ -304,15 +304,11 @@ mod tests {
         assert_eq!(read_tail(stderr.as_bytes()), end);
     }
 
-    /// Tests that run a `#!/bin/sh` program. They take turns: a process that another test starts
-    /// holds a copy of every open file until it runs its program, and a program that is open for
-    /// writing cannot start ("Text file busy").
+    /// Tests that run a `#!/bin/sh` program.
     #[cfg(unix)]
     mod with_a_program {
         use std::fs;
-        use std::os::unix::fs::PermissionsExt;
         use std::path::Path;
-        use std::sync::{Mutex, MutexGuard, PoisonError};
 
         use dyno_schema::ids::MeasureId;
         use dyno_schema::measure::MeasureValue;
@@ -333,13 +329,6 @@ mod tests {
         const HANG_SECONDS: u32 = 30;
         /// Bytes of stderr that fill a pipe many times over.
         const FLOOD_BYTES: usize = 1_000_000;
-
-        static TURN: Mutex<()> = Mutex::new(());
-
-        /// This test's turn to write and start programs, until the guard drops.
-        fn take_turn() -> MutexGuard<'static, ()> {
-            TURN.lock().unwrap_or_else(PoisonError::into_inner)
-        }
 
         fn request(timeout_ms: u32) -> RunRequest {
             RunRequest {
@@ -378,10 +367,21 @@ mod tests {
         }
 
         /// A driver for a `#!/bin/sh` program in `dir` that reads the request, then runs `body`.
+        ///
+        /// A child process copies the body into the executable file so this test process never
+        /// holds `driver.sh` open for writing: otherwise another test in this binary (such as
+        /// `memory::tests`) can fork while the file is open and make `execve` fail with `ETXTBSY`.
         fn program(dir: &Path, body: &str) -> ExecDriver {
+            let source = dir.join("driver.body");
             let path = dir.join("driver.sh");
-            fs::write(&path, format!("#!/bin/sh\nread -r request\n{body}")).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::write(&source, format!("#!/bin/sh\nread -r request\n{body}")).unwrap();
+            let status = Command::new("/bin/sh")
+                .args(["-c", "cp \"$1\" \"$2\" && chmod 755 \"$2\"", "_"])
+                .arg(&source)
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "cannot write test driver: {status}");
             ExecDriver::new(path)
         }
 
@@ -399,7 +399,6 @@ mod tests {
 
         #[test]
         fn the_program_gets_the_request_as_one_line_on_stdin() {
-            let _turn = take_turn();
             let dir = tempfile::tempdir().unwrap();
             let saved = dir.path().join("request.json");
             let body = format!(
@@ -417,7 +416,6 @@ mod tests {
 
         #[test]
         fn a_clean_run_gives_lab_measures() {
-            let _turn = take_turn();
             let messages = [
                 hello(RUNNER_PROTOCOL_VERSION),
                 DriverMessage::Mark {
@@ -450,7 +448,6 @@ mod tests {
 
         #[test]
         fn the_messages_end_at_done_or_error() {
-            let _turn = take_turn();
             let error = DriverMessage::Error {
                 message: "the game frame crashed".to_owned(),
                 t_ms: 5.0,
@@ -462,7 +459,6 @@ mod tests {
 
         #[test]
         fn a_line_that_is_not_a_message_is_a_protocol_error() {
-            let _turn = take_turn();
             let body = format!(
                 "{}echo 'not json'\n",
                 send(&[hello(RUNNER_PROTOCOL_VERSION)])
@@ -473,14 +469,12 @@ mod tests {
 
         #[test]
         fn another_protocol_version_is_a_protocol_error() {
-            let _turn = take_turn();
             let outcome = run_program(&send(&[hello(99), done()]), TIMEOUT_MS);
             assert!(assert_protocol_error(&outcome).contains("protocol version 99"));
         }
 
         #[test]
         fn a_first_message_that_is_not_hello_is_a_protocol_error() {
-            let _turn = take_turn();
             let outcome = run_program(&send(&[done()]), TIMEOUT_MS);
             assert_eq!(
                 assert_protocol_error(&outcome),
@@ -490,7 +484,6 @@ mod tests {
 
         #[test]
         fn an_early_exit_is_a_protocol_error_with_the_end_of_stderr() {
-            let _turn = take_turn();
             let body = format!(
                 "{}echo 'no browser found' >&2\nexit 3\n",
                 send(&[hello(RUNNER_PROTOCOL_VERSION)])
@@ -504,7 +497,6 @@ mod tests {
 
         #[test]
         fn a_secret_in_a_url_on_stderr_is_scrubbed() {
-            let _turn = take_turn();
             let body = format!("echo 'could not load {URL_WITH_SECRETS}' >&2\nexit 1\n");
             let outcome = run_program(&body, TIMEOUT_MS);
             let detail = assert_protocol_error(&outcome);
@@ -519,7 +511,6 @@ mod tests {
 
         #[test]
         fn a_program_that_fills_its_stderr_pipe_still_runs() {
-            let _turn = take_turn();
             let body = format!(
                 "head -c {FLOOD_BYTES} /dev/zero | tr '\\0' x >&2\n{}",
                 send(&[hello(RUNNER_PROTOCOL_VERSION), done()])
@@ -530,7 +521,6 @@ mod tests {
 
         #[test]
         fn a_timeout_kills_the_program() {
-            let _turn = take_turn();
             let dir = tempfile::tempdir().unwrap();
             let pid_file = dir.path().join("pid");
             let body = format!(
@@ -558,7 +548,6 @@ mod tests {
 
         #[test]
         fn a_program_that_says_hello_then_hangs_timed_out_after_its_hello() {
-            let _turn = take_turn();
             let dir = tempfile::tempdir().unwrap();
             let body = format!(
                 "{}exec sleep {HANG_SECONDS}\n",
@@ -579,7 +568,6 @@ mod tests {
 
         #[test]
         fn a_program_that_hangs_before_its_hello_never_started() {
-            let _turn = take_turn();
             let dir = tempfile::tempdir().unwrap();
             let body = format!("exec sleep {HANG_SECONDS}\n");
             let mut driver = program(dir.path(), &body);
@@ -590,7 +578,6 @@ mod tests {
 
         #[test]
         fn a_program_that_exits_after_its_hello_failed() {
-            let _turn = take_turn();
             let dir = tempfile::tempdir().unwrap();
             let mut driver = program(dir.path(), &send(&[hello(RUNNER_PROTOCOL_VERSION)]));
             let run = run_lab(&mut driver, &request(TIMEOUT_MS));
@@ -600,7 +587,6 @@ mod tests {
 
         #[test]
         fn a_program_that_does_not_start_is_a_run_error() {
-            let _turn = take_turn();
             let dir = tempfile::tempdir().unwrap();
             let mut driver = ExecDriver::new(dir.path().join("no-such-driver"));
             let error = driver.run(&request(TIMEOUT_MS)).unwrap_err();

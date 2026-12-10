@@ -840,9 +840,22 @@ pub fn user_agent_environment(user_agent: &str) -> Environment {
     }
 }
 
+/// Serializes child-process spawns against tests that close and immediately rebind a fixed TCP
+/// port: a sibling thread's `fork()` duplicates every open listening socket until its child
+/// finishes `execve()`, causing an immediate rebind of that port to fail with `EADDRINUSE`.
+#[cfg(test)]
+pub(crate) static PROCESS_SPAWN: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Holds a read guard on [`PROCESS_SPAWN`] while this test opens, drops and rebinds fixed
+    /// ports, so no sibling test can fork and briefly inherit the listening sockets.
+    #[cfg(target_os = "linux")]
+    fn no_fork() -> std::sync::RwLockReadGuard<'static, ()> {
+        PROCESS_SPAWN.read().unwrap_or_else(PoisonError::into_inner)
+    }
 
     const IPHONE_SAFARI: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) \
         AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.2 Mobile/15E148 Safari/604.1";
@@ -1212,28 +1225,28 @@ mod tests {
         IpAddr::V4(Ipv4Addr::new(127, 0, 0, n))
     }
 
-    /// A harness page's port whose whole range of game ports is free at these addresses, under
-    /// the last port.
+    /// A harness page's port whose whole range of game ports is free at these addresses.
+    /// Picks from below Linux's ephemeral port range (32768..60999), offset by the loopback
+    /// address's last octet, so neither another test nor another program's wildcard ephemeral
+    /// bind can steal a port mid-test.
     #[cfg(target_os = "linux")]
     fn free_range_at(addresses: &[IpAddr]) -> u16 {
-        loop {
-            let port = listen(addresses[0], 0)
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port();
-            let Some(last) = port.checked_add(GAME_PORTS) else {
-                continue;
-            };
-            let free = (port + 1..=last).all(|game| {
+        let base = match addresses[0] {
+            IpAddr::V4(v4) => 20_000 + u16::from(v4.octets()[3]) * 100,
+            IpAddr::V6(_) => 20_000,
+        };
+        let step = GAME_PORTS + 1;
+        for port in (base..32_768 - GAME_PORTS).step_by(usize::from(step)) {
+            let free = (port..=port + GAME_PORTS).all(|candidate| {
                 addresses
                     .iter()
-                    .all(|address| listen(*address, game).is_ok())
+                    .all(|address| listen(*address, candidate).is_ok())
             });
             if free {
                 return port;
             }
         }
+        panic!("no free {step}-port block below 32768 at {addresses:?}");
     }
 
     /// The port of each game listener.
@@ -1248,6 +1261,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_games_of_a_process_s_runs_take_the_ports_after_the_harness_s_in_turn_and_then_stop() {
+        let _no_fork = no_fork();
         let address = [own(3)];
         let port = free_range_at(&address);
         let mut used = GamePorts::default();
@@ -1276,6 +1290,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_busy_port_in_the_range_is_skipped_and_taken_once_it_is_free() {
+        let _no_fork = no_fork();
         let address = [own(5)];
         let port = free_range_at(&address);
         let mut used = GamePorts::default();
@@ -1298,6 +1313,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_run_s_game_has_one_port_at_every_address() {
+        let _no_fork = no_fork();
         let addresses = [own(6), own(7)];
         let port = free_range_at(&addresses);
         let mut used = GamePorts::default();
@@ -1345,27 +1361,64 @@ mod tests {
     #[test]
     fn a_driver_s_game_is_in_the_range_after_its_harness_page() {
         let folder = tempfile::tempdir().unwrap();
-        let port = loop {
-            let port = listen(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port();
-            if port.checked_add(GAME_PORTS).is_some() {
-                break port;
+        #[cfg(target_os = "linux")]
+        let (host, port, driver) = {
+            let _no_fork = no_fork();
+            let address = own(13);
+            let port = free_range_at(&[address]);
+            let host = address.to_string();
+            let options = ServeOptions {
+                host: Some(host.clone()),
+                tunnel_host: None,
+                port,
+                wait_for_browser: Duration::from_secs(1),
+                open_with: None,
+            };
+            (
+                host,
+                port,
+                ServeDriver::bind(folder.path(), &options).unwrap(),
+            )
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (host, port, driver) = {
+            let host = "127.0.0.1".to_owned();
+            // Another parallel test on 127.0.0.1 can take the ephemeral port between drop and
+            // bind, so retry a few times on Bind errors.
+            let mut bound = None;
+            for _ in 0..8 {
+                let port = loop {
+                    let port = listen(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+                        .unwrap()
+                        .local_addr()
+                        .unwrap()
+                        .port();
+                    if port.checked_add(GAME_PORTS).is_some() {
+                        break port;
+                    }
+                };
+                let options = ServeOptions {
+                    host: Some(host.clone()),
+                    tunnel_host: None,
+                    port,
+                    wait_for_browser: Duration::from_secs(1),
+                    open_with: None,
+                };
+                match ServeDriver::bind(folder.path(), &options) {
+                    Ok(driver) => {
+                        bound = Some((port, driver));
+                        break;
+                    }
+                    Err(ServeError::Bind { .. }) => continue,
+                    Err(error) => panic!("{error}"),
+                }
             }
+            let (port, driver) = bound.expect("bound a free port");
+            (host, port, driver)
         };
-        let options = ServeOptions {
-            host: Some("127.0.0.1".to_owned()),
-            tunnel_host: None,
-            port,
-            wait_for_browser: Duration::from_secs(1),
-            open_with: None,
-        };
-        let driver = ServeDriver::bind(folder.path(), &options).unwrap();
         assert_eq!(
             driver.harness_url().split("/?").next().unwrap(),
-            format!("http://127.0.0.1:{port}")
+            format!("http://{host}:{port}")
         );
         let game: u16 = driver
             .game_url()
@@ -1434,6 +1487,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_held_port_goes_back_when_its_driver_goes_unserved_and_is_used_for_good_once_served() {
+        let _no_fork = no_fork();
         let state = own_state();
         let address = own(9);
         let port = free_range_at(&[address]);
@@ -1459,6 +1513,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_driver_that_never_served_gives_its_game_port_back_to_the_next() {
+        // Takes the exclusive guard because `driver.run` spawns `no-such-browser` and this test
+        // also drops and immediately rebinds the same port.
+        let _spawn = PROCESS_SPAWN
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         let folder = tempfile::tempdir().unwrap();
         let address = own(10);
         let port = free_range_at(&[address]);
@@ -1504,6 +1563,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn when_no_game_port_binds_at_both_addresses_the_run_keeps_the_one_that_can_serve() {
+        let _no_fork = no_fork();
         let own = [own(11), own(12)];
         let port = free_range_at(&own);
         let range = || port + 1..=port + GAME_PORTS;

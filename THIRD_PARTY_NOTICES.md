@@ -5366,7 +5366,7 @@ Used by:
 - ns-keyed-archive 0.1.5: https://github.com/jkcoxson/ns_keyed_archive
 - num-conv 0.2.2: https://github.com/jhpratt/num-conv
 - pastey 0.2.3: https://github.com/as1100k/pastey
-- pin-project-lite 0.2.17: https://github.com/taiki-e/pin-project-lite
+- pin-project-lite 0.2.19: https://github.com/taiki-e/pin-project-lite
 - proc-macro2 1.0.107: https://github.com/dtolnay/proc-macro2
 - quote 1.0.47: https://github.com/dtolnay/quote
 - r-efi 5.3.0: https://github.com/r-efi/r-efi
@@ -5382,11 +5382,11 @@ Used by:
 - rustversion 1.0.23: https://github.com/dtolnay/rustversion
 - ryu-js 1.0.3: https://github.com/boa-dev/ryu-js
 - seq-macro 0.3.6: https://github.com/dtolnay/seq-macro
-- serde 1.0.229: https://github.com/serde-rs/serde
-- serde_core 1.0.229: https://github.com/serde-rs/serde
-- serde_derive 1.0.229: https://github.com/serde-rs/serde
+- serde 1.0.230: https://github.com/serde-rs/serde
+- serde_core 1.0.230: https://github.com/serde-rs/serde
+- serde_derive 1.0.230: https://github.com/serde-rs/serde
 - serde_derive_internals 0.30.0: https://github.com/serde-rs/serde
-- serde_json 1.0.154: https://github.com/serde-rs/json
+- serde_json 1.0.157: https://github.com/serde-rs/json
 - syn 2.0.119: https://github.com/dtolnay/syn
 - syn 3.0.9: https://github.com/dtolnay/syn
 - thiserror-impl 2.0.21: https://github.com/dtolnay/thiserror

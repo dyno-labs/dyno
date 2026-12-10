@@ -265,7 +265,12 @@ mod tests {
         let script = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(script.path(), body).unwrap();
         let path = script.into_temp_path();
-        let browser = LocalBrowser::open(Path::new("/bin/sh"), path.to_str().unwrap()).unwrap();
+        let browser = {
+            let _spawn = crate::PROCESS_SPAWN
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            LocalBrowser::open(Path::new("/bin/sh"), path.to_str().unwrap()).unwrap()
+        };
         (browser, path)
     }
 
@@ -311,12 +316,14 @@ mod tests {
         let started = Instant::now();
         let (browser, _script) = open_script("sleep 30 &\nexec sleep 30\n");
         let group = browser.child.id();
-        std::thread::sleep(Duration::from_millis(700));
-        // The run ended at 300 ms: the readings after it are left out.
-        let ended = started + Duration::from_millis(300);
+        std::thread::sleep(Duration::from_millis(400));
+        // Readings after `ended` are left out; wait past another sample interval first.
+        let ended = Instant::now();
+        let cutoff_ms = ended.duration_since(started).as_secs_f64() * 1_000.0;
+        std::thread::sleep(Duration::from_millis(400));
         let messages = browser.close(started, None, ended, 0.0);
         assert!(messages.iter().all(|message| match message {
-            DriverMessage::Memory { t_ms, .. } => *t_ms <= 300.0,
+            DriverMessage::Memory { t_ms, .. } => *t_ms <= cutoff_ms,
             _ => true,
         }));
         assert!(

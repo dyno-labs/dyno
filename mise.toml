@@ -27,7 +27,7 @@ node = "26.15.0"
 shellcheck = "0.11.0"
 shfmt = "3.15.0"
 # The Python scripts' linter and formatter (examples/webkit/open.py), with their defaults.
-ruff = "0.17.6"
+ruff = "0.17.7"
 # The workflows' linter, and their security check (.github/zizmor.yml).
 actionlint = "1.7.12"
 zizmor = "1.33.1"
